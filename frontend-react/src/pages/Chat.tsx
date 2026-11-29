@@ -154,10 +154,7 @@ export default function Chat() {
   }
 
   const cleanResponseText = (text: string) => {
-    // Remove table separators and pipe symbols
-    // Convert markdown-like tables to readable format
-    
-    // Remove lines that are just pipes and dashes (table borders)
+    // Simple clean: just remove table pipes and formatting
     let cleaned = text
       .split('\n')
       .filter(line => {
@@ -166,19 +163,6 @@ export default function Chat() {
         return !/^[\|\s\-:]+$/.test(trimmed)
       })
       .join('\n')
-
-    // Replace pipe-separated content with newlines for better readability
-    // But preserve actual table data by converting to list format
-    cleaned = cleaned.replace(/\|\s*([^|]+?)\s*\|/g, (_match, content) => {
-      const text = content.trim()
-      // Skip empty content
-      if (!text || text === '---' || text === '-') return ''
-      // Convert to bullet point
-      return `• ${text}\n`
-    })
-
-    // Clean up multiple consecutive newlines
-    cleaned = cleaned.replace(/\n{3,}/g, '\n\n')
 
     // Remove leading/trailing pipes from lines
     cleaned = cleaned
