@@ -43,7 +43,7 @@ echo ""
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_PATH="$PROJECT_ROOT/backend"
-FRONTEND_PATH="$PROJECT_ROOT/frontend-react"
+FRONTEND_PATH="$PROJECT_ROOT/frontend"
 
 # Check if Ollama is running
 echo "Checking Ollama..."
