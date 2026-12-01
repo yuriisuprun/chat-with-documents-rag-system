@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_device: Literal["cpu", "cuda"] = "cpu"
     embedding_normalize: bool = True
+    # Sentence-transformers v6.3.0 (Nov 2026): Supports token pooling, Matryoshka embeddings
 
     # ========================================================================
     # Vector Store Settings

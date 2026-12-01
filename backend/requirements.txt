@@ -21,7 +21,7 @@ PyMuPDF>=1.23.0
 
 # RAG & Vector DB
 chromadb>=0.3.21
-sentence-transformers>=2.2.0
+sentence-transformers==6.3.0  # Latest (Nov 2026) - Major improvements in token pooling, Matryoshka embeddings
 langchain>=0.1.0
 langchain-core>=0.1.0
 langchain-text-splitters>=0.0.1

@@ -40,7 +40,11 @@ class CrossEncoderReranker:
         logger.info(f"CrossEncoderReranker initialized with {model_name}")
 
     def _load_model(self) -> None:
-        """Load cross-encoder model lazily on first use."""
+        """
+        Load cross-encoder model lazily on first use.
+        
+        Uses sentence-transformers v6.3.0 CrossEncoder API.
+        """
         try:
             from sentence_transformers import CrossEncoder
 
@@ -49,7 +53,7 @@ class CrossEncoderReranker:
         except ImportError:
             logger.warning(
                 "sentence-transformers not available for reranking. "
-                "Install with: pip install sentence-transformers"
+                "Install with: pip install sentence-transformers>=6.3.0"
             )
             self.model = None
 
