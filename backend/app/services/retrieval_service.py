@@ -47,64 +47,105 @@ class RetrievalService:
         document_ids: Optional[list[str]] = None,
     ) -> list[RetrievedChunk]:
         """
-        Retrieve relevant chunks for a query.
+        Retrieve relevant chunks for a query using semantic search.
 
-        Steps:
-        1. Embed query text
-        2. Search vector store
-        3. Return results with metadata
+        Process:
+        1. Convert query text to embedding vector
+        2. Search vector database for similar chunks
+        3. Return top-k results with similarity scores
 
         Args:
-            query: Query text
-            top_k: Number of results to return
-            document_ids: Optional list of document IDs to filter by
+            query: Question or search text
+            top_k: Maximum number of chunks to return
+            document_ids: If provided, only search these documents
 
         Returns:
-            List of RetrievedChunk objects with similarity scores
+            List of RetrievedChunk objects, each with:
+            - text: Chunk content
+            - metadata: Document info (name, page, etc.)
+            - similarity_score: How relevant (0.0 to 1.0)
 
         Raises:
-            EmbeddingException: If query embedding fails
-            RetrievalException: If search fails
+            EmbeddingException: If converting query to embedding fails
+            RetrievalException: If searching vector database fails
         """
         try:
-            logger.debug(f"Retrieving chunks for query: '{query[:50]}...'")
+            logger.info(f"Searching for chunks matching: '{query[:50]}...'")
 
-            # Step 1: Embed query
-            try:
-                query_embedding = self.embedding_provider.embed_text(query)
-                logger.debug(f"Query embedded to {len(query_embedding)} dimensions")
-            except Exception as e:
-                logger.error(f"Failed to embed query: {e}")
-                raise EmbeddingException(f"Query embedding failed: {str(e)}")
+            # Step 1: Convert query text to embedding vector
+            query_embedding = self._get_query_embedding(query)
 
-            # Step 2: Build filter if document IDs specified
-            filter_dict = None
-            if document_ids:
-                # ChromaDB $in operator for filtering
-                filter_dict = {"document_id": {"$in": document_ids}}
-                logger.debug(f"Filtering to {len(document_ids)} documents")
+            # Step 2: Build search filter if document IDs provided
+            search_filter = self._build_search_filter(document_ids)
 
-            # Step 3: Search vector store
+            # Step 3: Search vector database
             retrieved_chunks = self.vector_store.search(
                 query_embedding=query_embedding,
                 top_k=top_k,
-                filter_dict=filter_dict,
+                filter_dict=search_filter,
             )
 
-            logger.info(
-                f"Retrieved {len(retrieved_chunks)} chunks for query, "
-                f"top similarity: {retrieved_chunks[0].similarity_score:.3f}"
-                if retrieved_chunks
-                else "Retrieved 0 chunks for query"
-            )
+            # Step 4: Log results
+            self._log_retrieval_results(retrieved_chunks)
 
             return retrieved_chunks
 
         except (EmbeddingException, RetrievalException):
             raise
         except Exception as e:
-            logger.error(f"Unexpected error during retrieval: {e}")
-            raise RetrievalException(f"Retrieval failed: {str(e)}")
+            logger.error(f"Search failed: {e}")
+            raise RetrievalException(f"Could not search documents: {str(e)}")
+
+    def _get_query_embedding(self, query: str) -> list[float]:
+        """
+        Convert query text to embedding vector.
+
+        Args:
+            query: Question or search text
+
+        Returns:
+            Embedding vector (list of floats)
+
+        Raises:
+            EmbeddingException: If embedding fails
+        """
+        try:
+            embedding = self.embedding_provider.embed_text(query)
+            logger.debug(f"Query converted to {len(embedding)}-dimension vector")
+            return embedding
+        except Exception as e:
+            logger.error(f"Could not convert query to embedding: {e}")
+            raise EmbeddingException(f"Query embedding failed: {str(e)}")
+
+    def _build_search_filter(self, document_ids: Optional[list[str]]) -> Optional[dict]:
+        """
+        Build vector database filter for specific documents.
+
+        Args:
+            document_ids: List of document IDs to include in search
+
+        Returns:
+            Filter dict for ChromaDB, or None if no filtering
+        """
+        if not document_ids:
+            return None
+
+        filter_dict = {"document_id": {"$in": document_ids}}
+        logger.debug(f"Limiting search to {len(document_ids)} document(s)")
+        return filter_dict
+
+    def _log_retrieval_results(self, chunks: list[RetrievedChunk]) -> None:
+        """Log retrieval results for debugging."""
+        if not chunks:
+            logger.info("No matching chunks found")
+            return
+
+        best_match = chunks[0]
+        logger.info(
+            f"Found {len(chunks)} matching chunk(s). "
+            f"Best match similarity: {best_match.similarity_score:.2f} "
+            f"({best_match.metadata.get('filename')} page {best_match.metadata.get('page_number')})"
+        )
 
     def index_document(
         self,

@@ -1,7 +1,8 @@
 """
 HuggingFace Sentence Transformers embedding provider.
 
-Uses sentence-transformers for semantic embeddings.
+Converts text to semantic embeddings using sentence-transformers library.
+Implements singleton pattern to minimize memory usage (one model loaded).
 """
 
 from typing import Optional
@@ -15,20 +16,34 @@ logger = get_logger(__name__)
 
 
 class HuggingFaceEmbeddingProvider(EmbeddingProvider):
-    """Embedding provider using HuggingFace sentence-transformers."""
+    """
+    Converts text to semantic embeddings using HuggingFace sentence-transformers.
+
+    Key Features:
+    - Singleton pattern: Only one model instance loaded (memory efficient)
+    - Lazy loading: Model loaded only on first use
+    - Batch processing: Efficient encoding of multiple texts
+    - Configurable: Device (CPU/GPU), normalization, model selection
+    """
 
     _instance: Optional["HuggingFaceEmbeddingProvider"] = None
     _model = None
+    _initialized = False
 
     def __new__(cls):
-        """Singleton pattern - only one model instance."""
+        """Enforce singleton pattern - only one instance allowed."""
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance._initialized = False
         return cls._instance
 
     def __init__(self):
-        """Initialize embedding provider (lazy loading)."""
+        """
+        Initialize the embedding provider.
+
+        Uses lazy loading - model is not downloaded/loaded until first use.
+        """
+        # Skip if already initialized
         if self._initialized:
             return
 
@@ -38,38 +53,53 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         self._model = None
         self._initialized = True
 
-        logger.debug(
-            f"HuggingFaceEmbeddingProvider initialized: "
-            f"model={self.model_name}, device={self.device}"
+        logger.info(
+            f"Embedding provider initialized: "
+            f"model={self.model_name}, device={self.device}, normalize={self.normalize}"
         )
 
-    def _load_model(self):
-        """Load model on first use (lazy loading)."""
+    def _load_model(self) -> None:
+        """
+        Download and load the embedding model on first use.
+
+        This is called lazily (when needed) to avoid delays during app startup.
+        The model is cached after first load.
+
+        Raises:
+            EmbeddingException: If model download or loading fails
+        """
+        # Skip if already loaded
         if self._model is not None:
             return
 
         try:
-            logger.debug(f"Loading embedding model: {self.model_name}")
+            logger.info(f"Loading embedding model: {self.model_name}")
             from sentence_transformers import SentenceTransformer
 
             self._model = SentenceTransformer(
                 self.model_name,
                 device=self.device,
             )
-            logger.info(f"Embedding model loaded: {self.model_name}")
+            logger.info(
+                f"Model loaded successfully. "
+                f"Dimension: {self.get_embedding_dimension()}, "
+                f"Device: {self.device}"
+            )
         except Exception as e:
-            logger.error(f"Failed to load embedding model: {e}")
-            raise EmbeddingException(f"Failed to load model {self.model_name}: {str(e)}")
+            logger.error(f"Model loading failed: {e}")
+            raise EmbeddingException(
+                f"Could not load embedding model '{self.model_name}': {str(e)}"
+            )
 
     def embed_text(self, text: str) -> list[float]:
         """
-        Embed a single text string.
+        Convert a single text to an embedding vector.
 
         Args:
-            text: Text to embed
+            text: Text to convert to embedding
 
         Returns:
-            Embedding vector as list of floats
+            Embedding vector as list of floats (e.g., 384 dims for all-MiniLM-L6-v2)
 
         Raises:
             EmbeddingException: If embedding fails
@@ -77,33 +107,30 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         try:
             self._load_model()
 
-            # Embed text
+            # Convert text to vector
             embedding = self._model.encode(
                 text,
                 normalize_embeddings=self.normalize,
-                convert_to_numpy=False,
+                convert_to_numpy=False,  # Keep as torch tensor (more efficient)
             )
 
             return embedding.tolist()
 
         except Exception as e:
-            logger.error(f"Failed to embed text: {e}")
-            raise EmbeddingException(f"Embedding failed: {str(e)}")
+            logger.error(f"Text embedding failed: {e}")
+            raise EmbeddingException(f"Could not embed text: {str(e)}")
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """
-        Embed multiple text strings with optimized batching.
+        Convert multiple texts to embedding vectors efficiently.
 
-        Uses sentence-transformers v6.3.0 optimizations:
-        - Token pooling-aware encoding
-        - Batch processing with show_progress_bar=False for server environments
-        - Convert to numpy=False for better memory efficiency
+        Uses batch processing for speed and memory efficiency.
 
         Args:
-            texts: List of texts to embed
+            texts: List of texts to convert
 
         Returns:
-            List of embedding vectors
+            List of embedding vectors (each is a list of floats)
 
         Raises:
             EmbeddingException: If embedding fails
@@ -111,41 +138,42 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         try:
             self._load_model()
 
-            # Use larger batch size for faster encoding
-            batch_size = 32  # Process 32 chunks at a time for speed
-            
-            # Embed texts in batch with optimized parameters (v6.3.0)
+            # Encode all texts in batches
             embeddings = self._model.encode(
                 texts,
                 normalize_embeddings=self.normalize,
-                convert_to_numpy=False,  # Keeps as torch tensor, more efficient
-                show_progress_bar=False,  # Suppress for server/batch operations
-                batch_size=batch_size,
+                convert_to_numpy=False,     # More memory efficient
+                show_progress_bar=False,    # Don't clutter server logs
+                batch_size=32,              # Process 32 at a time
                 device=self.device,
             )
 
+            # Convert to list of lists
             return [emb.tolist() for emb in embeddings]
 
         except Exception as e:
-            logger.error(f"Failed to embed texts: {e}")
-            raise EmbeddingException(f"Batch embedding failed: {str(e)}")
+            logger.error(f"Batch embedding failed: {e}")
+            raise EmbeddingException(f"Could not embed texts: {str(e)}")
 
     def get_embedding_dimension(self) -> int:
         """
-        Get the dimension of embeddings produced.
+        Get the dimension of embeddings produced by this model.
 
-        Uses sentence-transformers v6.3.0 API (get_embedding_dimension).
-        Note: Replaces deprecated get_sentence_embedding_dimension() from v6.2.0
+        For example:
+        - all-MiniLM-L6-v2: 384 dimensions
+        - all-mpnet-base-v2: 768 dimensions
 
         Returns:
-            Dimension of embedding vectors
+            Number of dimensions in embedding vectors
+
+        Raises:
+            EmbeddingException: If dimension cannot be determined
         """
         try:
             self._load_model()
-            # v6.3.0: Use get_embedding_dimension (new API)
             return self._model.get_embedding_dimension()
         except Exception as e:
-            logger.error(f"Failed to get embedding dimension: {e}")
+            logger.error(f"Could not get embedding dimension: {e}")
             raise EmbeddingException(f"Failed to get dimension: {str(e)}")
 
     def get_model_name(self) -> str:
@@ -153,6 +181,6 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         Get the name of the embedding model.
 
         Returns:
-            Model name/identifier
+            Model name (e.g., "sentence-transformers/all-MiniLM-L6-v2")
         """
         return self.model_name

@@ -99,109 +99,190 @@ async def chat(
     """
     Ask a question about indexed documents.
 
-    Uses RAG pipeline to retrieve relevant context and generate an answer
-    with source references.
+    This endpoint uses RAG (Retrieval-Augmented Generation) to:
+    1. Find relevant document sections
+    2. Generate an answer based on those sections
+    3. Return the answer with source references
 
     Args:
-        request: ChatRequest with query and optional document_ids
-        rag_service: RAG service (injected)
+        request: ChatRequest containing:
+            - query: The question to ask
+            - document_ids: Optional list of documents to search
+            - include_sources: Whether to return source citations
+
+        rag_service: RAG service for question answering (auto-injected)
 
     Returns:
-        ChatResponse with generated answer and source references
+        ChatResponse with:
+        - answer: The generated answer
+        - sources: List of source documents with page numbers
+        - context_sufficient: Whether enough context was available
 
     Raises:
-        400: Invalid query or no documents indexed
-        500: RAG pipeline error
+        400: Query is invalid (too long, malicious, etc.)
+        503: LLM service is unavailable
+        500: Unexpected error in processing
     """
     try:
-        # ====================================================================
-        # Input Validation (Phase 8)
-        # ====================================================================
-        
-        # Sanitize query
-        query = sanitize_text(request.query)
-        logger.info(f"Chat request: '{query[:50]}...'")
+        # Step 1: Validate and clean user input
+        validated_query = _validate_and_sanitize_query(request.query)
 
-        # Validate query length
-        try:
-            validate_query_length(query, max_length=settings.max_query_length)
-        except ValidationException as e:
-            logger.warning(f"Query validation failed: {e.message}")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e.message),
-            )
+        # Step 2: Check for security threats
+        _check_for_prompt_injection(validated_query)
 
-        # ====================================================================
-        # Prompt Injection Defense (Phase 8)
-        # ====================================================================
-        
-        prompt_defense = get_prompt_defense()
-        detection_result = prompt_defense.detect(query)
+        # Step 3: Generate answer using RAG pipeline
+        rag_result = _generate_answer_using_rag(
+            rag_service=rag_service,
+            query=validated_query,
+            document_ids=request.document_ids,
+        )
 
-        if detection_result.is_suspicious:
-            logger.warning(
-                f"Prompt injection detected: {detection_result}"
-            )
-            # Log but don't block (detection-only mode by default)
-            # In production, could set block_on_detection=True to reject
+        # Step 4: Extract and format source references
+        formatted_sources = _format_source_references(
+            sources=rag_result.get("sources", []),
+            include_sources=request.include_sources,
+        )
 
-        # ====================================================================
-        # RAG Pipeline
-        # ====================================================================
-        
-        try:
-            result = rag_service.answer_question(
-                question=query,
-                document_ids=request.document_ids,
-                top_k=8,  # Increased from 4 to get better results
-            )
-        except LLMUnavailableException as e:
-            logger.warning(f"LLM unavailable: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"LLM service temporarily unavailable. To use this feature, ensure your LLM provider ({settings.llm_provider}) is properly configured and accessible.",
-            )
-        except RAGException as e:
-            logger.error(f"RAG pipeline failed: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(e.message),
-            )
-
-        # Build source references
-        sources = []
-        if request.include_sources:
-            for source in result.get("sources", []):
-                logger.debug(
-                    f"Building source ref: filename={source.get('filename')}, "
-                    f"page={source.get('page_number')}, "
-                    f"similarity={source.get('similarity_score', 0.0)}"
-                )
-                source_ref = SourceReference(
-                    document_id=source.get("document_id", "unknown"),
-                    filename=source.get("filename", "Unknown"),
-                    page_number=source.get("page_number", 0),
-                    chunk_index=source.get("chunk_index", 0),
-                    similarity_score=source.get("similarity_score", 0.0),
-                    text_preview=source.get("text_preview", ""),
-                )
-                logger.debug(f"Created source_ref: similarity_score={source_ref.similarity_score}")
-                sources.append(source_ref)
-
+        # Step 5: Build and return response
         return ChatResponse(
-            query=request.query,
-            answer=result.get("answer", ""),
-            sources=sources,
-            context_sufficient=result.get("context_sufficient", False),
+            query=request.query,  # Return original query
+            answer=rag_result.get("answer", ""),
+            sources=formatted_sources,
+            context_sufficient=rag_result.get("context_sufficient", False),
             error=None,
         )
 
     except HTTPException:
+        # Re-raise HTTP errors (they have proper status codes)
         raise
     except Exception as e:
-        logger.error(f"Unexpected error in chat endpoint: {e}", exc_info=True)
+        logger.error(f"Unexpected error in chat: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to process chat request",
+            detail="Failed to process your question",
         )
+
+
+def _validate_and_sanitize_query(query: str) -> str:
+    """
+    Validate and clean user input.
+
+    Args:
+        query: User's question
+
+    Returns:
+        Cleaned query ready for processing
+
+    Raises:
+        HTTPException: If query is invalid
+    """
+    # Remove whitespace and harmful characters
+    cleaned_query = sanitize_text(query)
+    logger.info(f"Chat request: '{cleaned_query[:60]}...'")
+
+    # Check query length
+    try:
+        validate_query_length(cleaned_query, max_length=settings.max_query_length)
+    except ValidationException as e:
+        logger.warning(f"Invalid query: {e.message}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e.message),
+        )
+
+    return cleaned_query
+
+
+def _check_for_prompt_injection(query: str) -> None:
+    """
+    Check if query looks like a prompt injection attack.
+
+    Args:
+        query: User's question
+
+    Raises:
+        HTTPException: If suspicious activity detected (optional)
+    """
+    prompt_defense = get_prompt_defense()
+    detection = prompt_defense.detect(query)
+
+    if detection.is_suspicious:
+        logger.warning(f"Possible injection attempt: {detection.severity}")
+        # Currently logs only - doesn't block
+        # In production, can enable: raise HTTPException(status_code=400)
+
+
+def _generate_answer_using_rag(
+    rag_service: RAGService,
+    query: str,
+    document_ids: Optional[list[str]],
+) -> dict:
+    """
+    Use RAG service to answer the question.
+
+    Args:
+        rag_service: RAG service instance
+        query: The question
+        document_ids: Optional document filter
+
+    Returns:
+        RAG result with answer and sources
+
+    Raises:
+        HTTPException: If RAG fails
+    """
+    try:
+        result = rag_service.answer_question(
+            question=query,
+            document_ids=document_ids,
+            top_k=8,  # Retrieve more chunks for better context
+        )
+        return result
+    except LLMUnavailableException as e:
+        logger.error(f"LLM unavailable: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"The AI service is currently unavailable. "
+                f"Please ensure {settings.llm_provider} is running and accessible."
+            ),
+        )
+    except RAGException as e:
+        logger.error(f"RAG pipeline error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate an answer. Please try rephrasing your question.",
+        )
+
+
+def _format_source_references(
+    sources: list[dict],
+    include_sources: bool,
+) -> list[SourceReference]:
+    """
+    Convert raw sources from RAG into formatted response objects.
+
+    Args:
+        sources: Raw source data from RAG
+        include_sources: Whether user wants sources included
+
+    Returns:
+        List of SourceReference objects
+    """
+    if not include_sources:
+        return []
+
+    formatted_sources = []
+    for source in sources:
+        source_ref = SourceReference(
+            document_id=source.get("document_id", "unknown"),
+            filename=source.get("filename", "Unknown"),
+            page_number=source.get("page_number", 0),
+            chunk_index=source.get("chunk_index", 0),
+            similarity_score=source.get("similarity_score", 0.0),
+            text_preview=source.get("text_preview", ""),
+        )
+        formatted_sources.append(source_ref)
+
+    logger.debug(f"Formatted {len(formatted_sources)} source(s)")
+    return formatted_sources

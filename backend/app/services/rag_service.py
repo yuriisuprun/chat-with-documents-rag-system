@@ -67,221 +67,315 @@ class RAGService:
         top_k: int = 4,
     ) -> dict:
         """
-        Answer a question using RAG pipeline.
+        Answer a question by finding relevant documents and generating a response.
 
-        Steps:
-        1. Retrieve relevant chunks
-        2. Assemble context
-        3. Check context sufficiency
-        4. Generate answer with LLM
-        5. Extract and format sources
+        Process:
+        1. Find relevant document chunks using semantic search
+        2. Combine chunks into context
+        3. Optionally verify context is sufficient
+        4. Use LLM to generate answer based on context
+        5. Return answer with source references
 
         Args:
-            question: User question
-            document_ids: Optional list of document IDs to search
-            top_k: Number of chunks to retrieve
+            question: The question to answer
+            document_ids: If provided, only search these documents
+            top_k: Number of document chunks to retrieve
 
         Returns:
-            Dictionary with:
+            Dictionary containing:
             - query: Original question
-            - answer: Generated answer
-            - sources: List of source references
+            - answer: Generated answer text
+            - sources: List of source documents with page numbers
             - context_sufficient: Whether context was adequate
-            - retrieval_count: Number of chunks retrieved
+            - retrieval_count: Number of chunks used
 
         Raises:
-            RAGException: If any step fails
+            RAGException: If any step in the pipeline fails
         """
         try:
-            logger.info(f"Answering question: '{question[:50]}...'")
+            logger.info(f"Processing question: '{question[:60]}...'")
 
-            # Step 1: Retrieve relevant chunks
-            logger.debug("Step 1: Retrieving relevant chunks")
-            try:
-                retrieved_chunks = self.retrieval_service.retrieve(
-                    query=question,
-                    top_k=top_k,
-                    document_ids=document_ids,
-                )
-                retrieval_count = len(retrieved_chunks)
-                logger.debug(f"Retrieved {retrieval_count} chunks")
-            except Exception as e:
-                logger.error(f"Retrieval failed: {e}")
-                raise RAGException(f"Failed to retrieve context: {str(e)}")
+            # Step 1: Find relevant document chunks
+            context_chunks = self._retrieve_context(question, document_ids, top_k)
 
-            # Step 2: Assemble context
-            logger.debug("Step 2: Assembling context")
-            context = self._assemble_context(retrieved_chunks)
-            context_length = len(context)
-            logger.debug(f"Context assembled: {context_length} characters")
+            # Step 2: Combine chunks into readable context
+            combined_context = self._prepare_context(context_chunks)
 
-            # Step 3: Check context sufficiency (optional)
-            logger.debug("Step 3: Checking context sufficiency")
-            context_sufficient = True
-            if settings.rag_check_sufficiency and context:
-                try:
-                    context_sufficient = self._check_sufficiency(question, context)
-                    logger.debug(f"Context sufficiency: {context_sufficient}")
-                except Exception as e:
-                    logger.warning(f"Sufficiency check failed: {e}, proceeding anyway")
-                    context_sufficient = False
+            # Step 3: Check if we have enough relevant information
+            context_quality = self._assess_context_quality(question, combined_context)
 
-            # Step 4: Generate answer
-            logger.debug("Step 4: Generating answer with LLM")
-            try:
-                prompt = build_rag_prompt(question, context)
-                answer = self.llm_provider.generate(prompt)
-                logger.debug(f"Answer generated: {len(answer)} characters")
-            except LLMUnavailableException as e:
-                logger.error(f"LLM generation failed: {e}")
-                raise RAGException(f"Failed to generate answer: {str(e)}")
+            # Step 4: Generate answer using LLM
+            generated_answer = self._generate_answer(question, combined_context)
 
-            # Step 5: Extract sources
-            logger.debug("Step 5: Extracting source references")
-            logger.debug(f"Retrieved chunks count: {len(retrieved_chunks)}")
-            for i, chunk in enumerate(retrieved_chunks):
-                logger.debug(f"Chunk {i}: similarity={chunk.similarity_score:.4f}, page={chunk.metadata.get('page_number')}")
-            sources = self._extract_sources(retrieved_chunks)
-            logger.debug(f"Extracted {len(sources)} sources")
+            # Step 5: Extract source references from retrieved chunks
+            source_list = self._extract_source_references(context_chunks)
 
+            # Build and return result
             result = {
                 "query": question,
-                "answer": answer,
-                "sources": sources,
-                "context_sufficient": context_sufficient,
-                "retrieval_count": retrieval_count,
+                "answer": generated_answer,
+                "sources": source_list,
+                "context_sufficient": context_quality,
+                "retrieval_count": len(context_chunks),
             }
 
-            logger.info(f"Question answered successfully with {len(sources)} sources")
+            logger.info(
+                f"Answer generated successfully. "
+                f"Used {len(context_chunks)} chunks from {len(source_list)} sources."
+            )
             return result
 
         except RAGException:
             raise
         except Exception as e:
-            logger.error(f"Unexpected error in RAG pipeline: {e}")
-            raise RAGException(f"RAG pipeline failed: {str(e)}")
+            logger.error(f"Answer generation failed: {e}")
+            raise RAGException(f"Could not answer question: {str(e)}")
 
-    def _assemble_context(self, chunks: list[RetrievedChunk]) -> str:
+    def _retrieve_context(
+        self,
+        question: str,
+        document_ids: Optional[list[str]],
+        top_k: int,
+    ) -> list[RetrievedChunk]:
         """
-        Assemble context from retrieved chunks.
+        Find document chunks most relevant to the question.
 
         Args:
-            chunks: List of retrieved chunks
+            question: The question to answer
+            document_ids: Optional list of documents to search
+            top_k: Number of chunks to retrieve
 
         Returns:
-            Formatted context string
+            List of relevant document chunks
+
+        Raises:
+            RAGException: If retrieval fails
         """
-        if not chunks:
-            return ""
+        try:
+            logger.debug("Step 1: Searching for relevant document chunks")
+            chunks = self.retrieval_service.retrieve(
+                query=question,
+                top_k=top_k,
+                document_ids=document_ids,
+            )
+            logger.debug(f"Retrieved {len(chunks)} relevant chunks")
+            return chunks
+        except Exception as e:
+            logger.error(f"Could not retrieve relevant documents: {e}")
+            raise RAGException(f"Document search failed: {str(e)}")
 
-        # Sort by page number for readability
-        sorted_chunks = sorted(chunks, key=lambda x: (
-            x.metadata.get("page_number", 0),
-            x.metadata.get("chunk_index", 0),
-        ))
-
-        context_parts = []
-        for chunk in sorted_chunks:
-            page = chunk.metadata.get("page_number", "?")
-            context_parts.append(f"[Page {page}]\n{chunk.text}")
-
-        context = "\n\n".join(context_parts)
-
-        # Truncate if too long
-        if len(context) > settings.rag_max_context_tokens * 4:  # Rough token estimate
-            logger.warning("Context exceeds max size, truncating")
-            context = context[: settings.rag_max_context_tokens * 4]
-
-        return context
-
-    def _check_sufficiency(self, question: str, context: str) -> bool:
+    def _prepare_context(self, chunks: list[RetrievedChunk]) -> str:
         """
-        Check if context is sufficient to answer question.
+        Combine document chunks into a readable context for the LLM.
 
-        Uses LLM to validate.
+        Chunks are sorted by page number for logical flow.
+        Each chunk is labeled with its source (page number, etc).
 
         Args:
-            question: User question
-            context: Retrieved context
+            chunks: Retrieved document chunks
 
         Returns:
-            True if context is sufficient
+            Formatted context string ready for LLM
+
+        Raises:
+            RAGException: If context assembly fails
+        """
+        try:
+            logger.debug("Step 2: Combining document chunks into context")
+
+            if not chunks:
+                logger.debug("No chunks to combine")
+                return ""
+
+            # Sort chunks by page number for readability
+            sorted_chunks = sorted(
+                chunks,
+                key=lambda x: (
+                    x.metadata.get("page_number", 0),
+                    x.metadata.get("chunk_index", 0),
+                )
+            )
+
+            # Format each chunk with source information
+            formatted_parts = []
+            for chunk in sorted_chunks:
+                page_num = chunk.metadata.get("page_number", "?")
+                formatted_part = f"[Page {page_num}]\n{chunk.text}"
+                formatted_parts.append(formatted_part)
+
+            # Join all parts with clear separation
+            full_context = "\n\n---\n\n".join(formatted_parts)
+
+            # Warn if context is very large
+            context_size_mb = len(full_context) / (1024 * 1024)
+            if context_size_mb > 1:
+                logger.warning(f"Large context assembled ({context_size_mb:.1f}MB)")
+
+            # Truncate if too large for LLM
+            if len(full_context) > settings.rag_max_context_tokens * 4:
+                logger.warning(
+                    f"Context too large ({len(full_context)} chars), "
+                    f"truncating to {settings.rag_max_context_tokens * 4}"
+                )
+                full_context = full_context[: settings.rag_max_context_tokens * 4]
+
+            logger.debug(f"Context prepared: {len(full_context)} characters")
+            return full_context
+
+        except Exception as e:
+            logger.error(f"Could not prepare context: {e}")
+            raise RAGException(f"Context preparation failed: {str(e)}")
+
+    def _assess_context_quality(self, question: str, context: str) -> bool:
+        """
+        Assess whether the retrieved context is sufficient to answer the question.
+
+        Optionally uses LLM to validate relevance. Can be disabled in config.
+
+        Args:
+            question: The question being answered
+            context: The retrieved context
+
+        Returns:
+            True if context appears sufficient, False otherwise
+        """
+        try:
+            logger.debug("Step 3: Assessing context quality")
+
+            if not settings.rag_check_sufficiency or not context:
+                logger.debug("Context quality check disabled or no context")
+                return bool(context)
+
+            # Use LLM to assess sufficiency
+            assessment = self._llm_assess_sufficiency(question, context)
+            logger.debug(f"Context quality assessment: {assessment}")
+            return assessment
+
+        except Exception as e:
+            logger.warning(f"Context assessment failed: {e}, assuming sufficient")
+            return False
+
+    def _llm_assess_sufficiency(self, question: str, context: str) -> bool:
+        """
+        Use LLM to determine if context is sufficient for answering question.
+
+        Args:
+            question: The question
+            context: Retrieved document context
+
+        Returns:
+            True if LLM thinks context is sufficient
         """
         try:
             prompt = build_sufficiency_check_prompt(question, context)
             response = self.llm_provider.generate(prompt, temperature=0.0)
 
-            # Parse response - extract just the first word
-            response_clean = response.upper().strip()
-            
-            # Get first word (split on whitespace/punctuation)
+            # Extract first word (should be SUFFICIENT or INSUFFICIENT)
             import re
+            response_clean = response.upper().strip()
             words = re.findall(r'\b[A-Z]+\b', response_clean)
-            
-            if words:
-                first_word = words[0]
-                logger.debug(f"Sufficiency check response: '{response_clean}' -> extracted: '{first_word}'")
-                return first_word == "SUFFICIENT"
-            
-            logger.debug(f"Sufficiency check response: '{response_clean}' (no clear word found)")
-            return False
+
+            if words and words[0] == "SUFFICIENT":
+                logger.debug(f"LLM assessment: SUFFICIENT")
+                return True
+            else:
+                logger.debug(f"LLM assessment: INSUFFICIENT (response: {response_clean})")
+                return False
 
         except Exception as e:
-            logger.warning(f"Sufficiency check error: {e}")
+            logger.warning(f"LLM sufficiency check failed: {e}")
             return False
 
-    def _extract_sources(self, chunks: list[RetrievedChunk]) -> list[dict]:
+    def _generate_answer(self, question: str, context: str) -> str:
         """
-        Extract and deduplicate source references from chunks.
+        Use LLM to generate answer based on question and context.
 
         Args:
-            chunks: Retrieved chunks with metadata
+            question: The question to answer
+            context: Retrieved document context
 
         Returns:
-            List of unique source references with best similarity score
+            Generated answer text
+
+        Raises:
+            LLMUnavailableException: If LLM is not accessible
         """
-        sources = {}  # Use dict to track best score per source
+        try:
+            logger.debug("Step 4: Generating answer using LLM")
+            prompt = build_rag_prompt(question, context)
+            answer = self.llm_provider.generate(prompt)
+            logger.debug(f"Answer generated: {len(answer)} characters")
+            return answer
+        except LLMUnavailableException as e:
+            logger.error(f"LLM service unavailable: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Answer generation failed: {e}")
+            raise LLMUnavailableException(f"Could not generate answer: {str(e)}")
 
-        for chunk in chunks:
-            # Build source reference from metadata
-            source_key = (
-                chunk.metadata.get("document_id"),
-                chunk.metadata.get("page_number"),
-                chunk.metadata.get("filename"),
-            )
+    def _extract_source_references(
+        self,
+        chunks: list[RetrievedChunk],
+    ) -> list[dict]:
+        """
+        Extract unique source references from retrieved chunks.
 
-            # Get similarity score from chunk object (not metadata)
-            similarity = chunk.similarity_score
+        Each unique document/page combination is included once,
+        with the highest relevance score from that source.
 
-            logger.debug(f"Processing chunk: {chunk.chunk_id[:8]}... similarity={similarity:.4f} page={chunk.metadata.get('page_number')}")
+        Args:
+            chunks: Retrieved document chunks
 
-            # Keep the best (highest) similarity score for this source
-            if source_key not in sources or similarity > sources[source_key]["similarity_score"]:
-                # Create text preview (first 200 chars)
-                text_preview = chunk.text[:200] if chunk.text else ""
-                
-                sources[source_key] = {
-                    "filename": chunk.metadata.get("filename", "Unknown"),
-                    "page_number": chunk.metadata.get("page_number", 0),
-                    "document_id": chunk.metadata.get("document_id", "Unknown"),
-                    "chunk_index": chunk.metadata.get("chunk_index", 0),
-                    "similarity_score": similarity,
-                    "text_preview": text_preview,
-                }
-                logger.debug(
-                    f"Updated source {source_key[2]} page {source_key[1]}: "
-                    f"similarity={similarity:.4f}, chunk_id={chunk.chunk_id}"
+        Returns:
+            List of source references, each with:
+            - filename: Document file name
+            - page_number: Page in document
+            - similarity_score: Relevance score (0.0 to 1.0)
+            - text_preview: First 200 characters of content
+        """
+        try:
+            logger.debug("Step 5: Extracting source references")
+
+            # Deduplicate sources, keeping highest similarity score
+            sources_dict = {}
+
+            for chunk in chunks:
+                # Create unique key for this source location
+                source_key = (
+                    chunk.metadata.get("document_id"),
+                    chunk.metadata.get("page_number"),
+                    chunk.metadata.get("filename"),
                 )
 
-        # Convert to list and sort by page number
-        result = list(sources.values())
-        result.sort(key=lambda x: x.get("page_number", 0))
-        
-        # Log extraction summary
-        log_sources = [
-            (s['filename'], s['page_number'], f"{s['similarity_score']:.3f}")
-            for s in result
-        ]
-        logger.debug(f"Extracted {len(result)} sources: {log_sources}")
+                similarity_score = chunk.similarity_score
+                logger.debug(
+                    f"Source: {source_key[2]} page {source_key[1]}, "
+                    f"similarity: {similarity_score:.3f}"
+                )
 
-        return result
+                # Keep the highest similarity score for this source
+                if source_key not in sources_dict:
+                    text_preview = chunk.text[:200] if chunk.text else ""
+
+                    sources_dict[source_key] = {
+                        "filename": chunk.metadata.get("filename", "Unknown"),
+                        "page_number": chunk.metadata.get("page_number", 0),
+                        "document_id": chunk.metadata.get("document_id", "Unknown"),
+                        "chunk_index": chunk.metadata.get("chunk_index", 0),
+                        "similarity_score": similarity_score,
+                        "text_preview": text_preview,
+                    }
+                elif similarity_score > sources_dict[source_key]["similarity_score"]:
+                    # Update if we found a higher similarity score
+                    sources_dict[source_key]["similarity_score"] = similarity_score
+
+            # Convert to sorted list
+            sources_list = list(sources_dict.values())
+            sources_list.sort(key=lambda x: x.get("page_number", 0))
+
+            logger.debug(f"Extracted {len(sources_list)} unique source(s)")
+            return sources_list
+
+        except Exception as e:
+            logger.error(f"Could not extract sources: {e}")
+            return []
