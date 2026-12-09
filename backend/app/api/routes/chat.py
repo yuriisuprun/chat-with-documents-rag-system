@@ -5,6 +5,8 @@ Handles question answering using the RAG pipeline with source references.
 Includes input validation and prompt injection defense (Phase 8).
 """
 
+from typing import Optional
+
 from fastapi import APIRouter, HTTPException, status, Depends
 
 from app.api.dependencies import get_rag_service
